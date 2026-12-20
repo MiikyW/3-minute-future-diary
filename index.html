@@ -121,6 +121,8 @@ textarea::placeholder{color:var(--trace)}
 .actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:28px}
 .actions .spacer{flex:1}
 .danger{background:none;border:0;color:var(--dim);padding:8px 10px}
+.save-note{color:var(--dim);font-size:13.5px;line-height:1.8;margin:14px 0 0}
+.save-state{color:var(--sage);font-family:"LXGW WenKai","Kaiti SC",serif;font-size:15px;white-space:nowrap}
 .stamp{position:absolute;right:28px;top:24px;width:88px;height:88px;border:2.5px solid var(--seal);border-radius:50%;color:var(--seal);
   box-shadow:inset 0 0 0 2px var(--surface),inset 0 0 0 3.5px color-mix(in srgb,var(--seal) 65%,transparent);
   display:flex;align-items:center;justify-content:center;text-align:center;transform:rotate(-8deg);
@@ -215,7 +217,7 @@ footer .wrap-inner{border-top:1px dashed var(--border);padding-top:26px}
 </main>
 
 <footer class="wrap"><div class="wrap-inner">
-  <p>写下的内容只留在这次打开的页面里，不会上传。关掉页面前，记得点「下载我的日记」，把它们收好。</p>
+  <p>你写的内容会自动保存在这台设备的浏览器里，关掉再打开还在，也不会上传。换手机或换浏览器不会同步，想留一份备份，可以点「下载我的日记」。</p>
   <p>描摹句和灵感范例是按每周主题写的；写作方法与主题顺序来自原书。</p>
 </div></footer>
 
@@ -390,7 +392,7 @@ var TEN_POINTS = [
   { title: "只分享实现了的事", body: "和朋友一起写时，只交流已经成真的好事。运气会人传人，听别人的故事也能沾到好运。" },
 ];
 
-var entries = {};           // day -> {date, tracedMode, content, realized, note}，仅本次打开期间
+var entries = {};           // day -> {date, tracedMode, content, realized, note}，自动保存在本机浏览器
 var currentDay = 1;
 var justSavedDay = null;
 var showExamples = false;
@@ -408,15 +410,101 @@ function doneCount(){ return Object.keys(entries).length; }
 function realizedCount(){ return Object.keys(entries).filter(function(d){return entries[d].realized;}).length; }
 function nextDay(){ for(var d=1;d<=49;d++) if(!entries[d]) return d; return null; }
 
-function loadDraft(day){
-  var e = entries[day];
-  draft = {
-    day: day,
-    date: e ? e.date : todayISO(),
-    traced: e && e.tracedMode==="typed" ? tracingOf(day) : "",
-    readDone: !!(e && e.tracedMode==="read"),
-    content: e ? e.content : ""
+
+/* ---------- 自动保存到这台设备的浏览器 ---------- */
+var STORAGE_KEY = "future-diary-49-v1";
+var drafts = {};            // day -> {date, traced, readDone, content}，还没打卡的草稿也保存
+var saveHint = "";
+var saveTimer = null;
+function cleanEntry(e){
+  if(!e || typeof e !== "object") return null;
+  return {
+    date: typeof e.date === "string" && e.date ? e.date : todayISO(),
+    tracedMode: ["typed","read","none"].indexOf(e.tracedMode) >= 0 ? e.tracedMode : "none",
+    content: typeof e.content === "string" ? e.content : "",
+    realized: !!e.realized,
+    note: typeof e.note === "string" ? e.note : ""
   };
+}
+function cleanDraft(d){
+  if(!d || typeof d !== "object") return null;
+  return {
+    date: typeof d.date === "string" && d.date ? d.date : todayISO(),
+    traced: typeof d.traced === "string" ? d.traced : "",
+    readDone: !!d.readDone,
+    content: typeof d.content === "string" ? d.content : ""
+  };
+}
+function restoreState(){
+  try{
+    var raw = localStorage.getItem(STORAGE_KEY);
+    if(!raw) return;
+    var data = JSON.parse(raw);
+    if(!data || typeof data !== "object") return;
+    if(data.entries && typeof data.entries === "object"){
+      Object.keys(data.entries).forEach(function(k){
+        var day = Number(k), e = cleanEntry(data.entries[k]);
+        if(day >= 1 && day <= 49 && e) entries[day] = e;
+      });
+    }
+    if(data.drafts && typeof data.drafts === "object"){
+      Object.keys(data.drafts).forEach(function(k){
+        var day = Number(k), d = cleanDraft(data.drafts[k]);
+        if(day >= 1 && day <= 49 && d) drafts[day] = d;
+      });
+    }
+    if(typeof data.currentDay === "number" && data.currentDay >= 1 && data.currentDay <= 49){
+      currentDay = Math.round(data.currentDay);
+    }
+    if(doneCount() || Object.keys(drafts).length) saveHint = "已恢复上次写的内容";
+  }catch(err){
+    entries = {}; drafts = {}; currentDay = 1; saveHint = "";
+  }
+}
+function paintSaveHint(){
+  var el = document.getElementById("save-state");
+  if(el) el.textContent = saveHint;
+}
+function persistNow(){
+  if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+  try{
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({v:1, entries:entries, drafts:drafts, currentDay:currentDay}));
+    saveHint = "已保存 ✓";
+  }catch(err){
+    saveHint = "这台设备没能自动保存，记得下载备份";
+  }
+  paintSaveHint();
+}
+function scheduleSave(){
+  saveHint = "正在保存…";
+  paintSaveHint();
+  if(saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(persistNow, 400);
+}
+function rememberDraft(){
+  if(!draft) return;
+  drafts[draft.day] = {date:draft.date, traced:draft.traced, readDone:!!draft.readDone, content:draft.content};
+  scheduleSave();
+}
+window.addEventListener("beforeunload", function(){
+  if(saveTimer) persistNow();
+});
+
+function loadDraft(day){
+  var saved = drafts[day];
+  if(saved){
+    draft = { day: day, date: saved.date || todayISO(), traced: saved.traced || "",
+      readDone: !!saved.readDone, content: saved.content || "" };
+  } else {
+    var e = entries[day];
+    draft = {
+      day: day,
+      date: e ? e.date : todayISO(),
+      traced: e && e.tracedMode==="typed" ? tracingOf(day) : "",
+      readDone: !!(e && e.tracedMode==="read"),
+      content: e ? e.content : ""
+    };
+  }
   showExamples = false; confirmDelete = false;
 }
 function traceState(){
@@ -500,6 +588,7 @@ function renderToday(){
         ? '<span>确定删除这一天？ <button type="button" class="pill solid" id="delete-yes">删除</button> <button type="button" class="pill" id="delete-no">取消</button></span>'
         : '<button type="button" class="danger" id="delete-btn">删除这一天</button>') : "")
     + "</div>"
+    + '<p class="save-note">写的内容会自动保存在这台设备的浏览器里，关掉再打开还在；换手机或换浏览器不会同步。 <span class="save-state" id="save-state" role="status">'+esc(saveHint)+"</span></p>"
     + (entry && entry.realized ? '<p style="color:var(--sage);font-weight:700;margin-top:16px">这一天写下的事已经成真了'+(entry.note?"："+esc(entry.note):"")+"。</p>" : "")
     + "</div></div>";
   document.getElementById("tab-today").innerHTML = html;
@@ -511,7 +600,7 @@ function bindToday(){
   var $ = function(id){ return document.getElementById(id); };
   $("prev-day").onclick = function(){ goDay(currentDay-1); };
   $("next-day").onclick = function(){ goDay(currentDay+1); };
-  $("entry-date").onchange = function(e){ draft.date = e.target.value || todayISO(); };
+  $("entry-date").onchange = function(e){ draft.date = e.target.value || todayISO(); rememberDraft(); };
   $("timer-toggle").onclick = function(){
     if(timerLeft===0) timerLeft = 180;
     timerRunning = !timerRunning;
@@ -532,22 +621,23 @@ function bindToday(){
     prog.style.color = complete ? "var(--sage)" : "var(--dim)";
     prog.style.fontWeight = complete ? "700" : "";
     var rb = $("read-btn"); if(rb && complete) rb.remove();
+    rememberDraft();
   };
   var rb = $("read-btn");
-  if(rb) rb.onclick = function(){ draft.readDone = !draft.readDone; renderToday(); };
-  $("content").oninput = function(e){ draft.content = e.target.value; };
+  if(rb) rb.onclick = function(){ draft.readDone = !draft.readDone; rememberDraft(); renderToday(); };
+  $("content").oninput = function(e){ draft.content = e.target.value; rememberDraft(); };
   document.querySelectorAll("[data-feeling]").forEach(function(b){
     b.onclick = function(){
       var word = b.getAttribute("data-feeling"), c = draft.content.trimEnd();
       if(!c) draft.content = word+"。";
       else if(c.endsWith(word) || c.endsWith(word+"。") || c.endsWith(word+"！")) { /* 已有 */ }
       else draft.content = c.replace(/[。！!]+$/,"")+"，"+word+"。";
-      $("content").value = draft.content; $("content").focus();
+      $("content").value = draft.content; rememberDraft(); $("content").focus();
     };
   });
   $("examples-btn").onclick = function(){ showExamples = !showExamples; renderToday(); };
   document.querySelectorAll("[data-example]").forEach(function(b){
-    b.onclick = function(){ draft.content = b.getAttribute("data-example"); renderToday(); document.getElementById("content").focus(); };
+    b.onclick = function(){ draft.content = b.getAttribute("data-example"); rememberDraft(); renderToday(); document.getElementById("content").focus(); };
   });
   $("save-btn").onclick = function(){
     var ts = traceState();
@@ -559,13 +649,14 @@ function bindToday(){
     var old = entries[currentDay];
     entries[currentDay] = { date: draft.date, tracedMode: mode, content: draft.content.trim(),
       realized: old ? old.realized : false, note: old ? old.note : "" };
+    drafts[currentDay] = {date:draft.date, traced:draft.traced, readDone:!!draft.readDone, content:draft.content};
     justSavedDay = currentDay;
     notice = doneCount()===49
-      ? "49 天都写完了。从小幸运一路写到「神同步」，去回望一下，哪些好事真的发生了。记得下载保存。"
+      ? "49 天都写完了。从小幸运一路写到「神同步」，去回望一下，哪些好事真的发生了。想留备份可以下载一份。"
       : draft.content.trim()
         ? "写好了。合上本子，忘掉它，带着这份心情去过今天吧。"
         : "写好了。只描摹也很好，心已经安静下来了。";
-    renderAll();
+    renderAll(); persistNow();
   };
   var gn = $("go-next"); if(gn) gn.onclick = function(){ goDay(nextDay()); };
   $("copy-btn").onclick = function(){
@@ -578,8 +669,8 @@ function bindToday(){
   $("download-btn").onclick = downloadDiary;
   var db = $("delete-btn"); if(db) db.onclick = function(){ confirmDelete = true; renderToday(); };
   var dy = $("delete-yes"); if(dy) dy.onclick = function(){
-    delete entries[currentDay]; justSavedDay = null;
-    loadDraft(currentDay); notice = "这一天已恢复为未打卡，可以重新写。"; renderAll();
+    delete entries[currentDay]; delete drafts[currentDay]; justSavedDay = null;
+    loadDraft(currentDay); notice = "这一天已恢复为未打卡，可以重新写。"; renderAll(); persistNow();
   };
   var dn = $("delete-no"); if(dn) dn.onclick = function(){ confirmDelete = false; renderToday(); };
 }
@@ -658,13 +749,13 @@ function renderReview(){
   var rd = document.getElementById("review-download"); if(rd) rd.onclick = downloadDiary;
   document.querySelectorAll("[data-goto]").forEach(function(b){ b.onclick = function(){ goDay(Number(b.getAttribute("data-goto"))); }; });
   document.querySelectorAll("[data-realized]").forEach(function(b){
-    b.onclick = function(){ var d = b.getAttribute("data-realized"); entries[d].realized = !entries[d].realized; renderAll(); showTab("review"); };
+    b.onclick = function(){ var d = b.getAttribute("data-realized"); entries[d].realized = !entries[d].realized; renderAll(); showTab("review"); persistNow(); };
   });
   document.querySelectorAll("[data-note-save]").forEach(function(b){
     b.onclick = function(){
       var d = b.getAttribute("data-note-save");
       entries[d].note = document.querySelector('[data-note="'+d+'"]').value.trim();
-      renderAll(); showTab("review");
+      renderAll(); showTab("review"); persistNow();
     };
   });
 }
@@ -715,7 +806,7 @@ function showTab(tab){
 function goDay(d){
   currentDay = Math.min(49, Math.max(1, d));
   justSavedDay = null; notice = "";
-  loadDraft(currentDay); renderAll(); showTab("today");
+  loadDraft(currentDay); renderAll(); showTab("today"); persistNow();
   document.querySelector("nav.tabs").scrollIntoView({behavior:"smooth", block:"start"});
 }
 document.querySelectorAll("nav.tabs button").forEach(function(b){
@@ -732,7 +823,8 @@ document.getElementById("cta-guide").onclick = function(){
 
 document.querySelector(".js-today").textContent = formatDate(todayISO()) + " · 早上好";
 document.querySelector(".js-today-date").textContent = formatDate(todayISO());
-loadDraft(1);
+restoreState();
+loadDraft(currentDay);
 renderGuide();
 renderAll();
 </script>
