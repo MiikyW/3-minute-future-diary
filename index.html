@@ -410,6 +410,40 @@ function doneCount(){ return Object.keys(entries).length; }
 function realizedCount(){ return Object.keys(entries).filter(function(d){return entries[d].realized;}).length; }
 function nextDay(){ for(var d=1;d<=49;d++) if(!entries[d]) return d; return null; }
 
+/* ---------- 按日历自动推进：打开就是今天该写的那一页，不用点箭头 ---------- */
+var startDate = null;       // 第 1 天的日期（ISO），从已写的第一页推算并保存
+function isoDayNum(iso){
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+  if(!m) return null;
+  return Math.round(Date.UTC(+m[1], +m[2]-1, +m[3]) / 86400000);
+}
+function addDaysISO(iso, n){
+  var num = isoDayNum(iso);
+  if(num === null) return iso;
+  var d = new Date((num + n) * 86400000), p = function(x){ return String(x).padStart(2,"0"); };
+  return d.getUTCFullYear()+"-"+p(d.getUTCMonth()+1)+"-"+p(d.getUTCDate());
+}
+function inferStartDate(){
+  if(startDate) return startDate;
+  var best = null;
+  [entries, drafts].forEach(function(map){
+    Object.keys(map).forEach(function(k){
+      var day = Number(k), date = map[k] && map[k].date;
+      if(day >= 1 && day <= 49 && isoDayNum(date) !== null && (!best || day < best.day)){
+        best = { day: day, date: date };
+      }
+    });
+  });
+  if(best) startDate = addDaysISO(best.date, -(best.day - 1));
+  return startDate;
+}
+function todayDay(){
+  var start = inferStartDate();
+  if(!start) return 1;
+  var diff = isoDayNum(todayISO()) - isoDayNum(start);
+  return Math.min(49, Math.max(1, diff + 1));
+}
+
 
 /* ---------- 自动保存到这台设备的浏览器 ---------- */
 var STORAGE_KEY = "future-diary-49-v1";
@@ -456,9 +490,12 @@ function restoreState(){
     if(typeof data.currentDay === "number" && data.currentDay >= 1 && data.currentDay <= 49){
       currentDay = Math.round(data.currentDay);
     }
+    if(typeof data.startDate === "string" && isoDayNum(data.startDate) !== null){
+      startDate = data.startDate;
+    }
     if(doneCount() || Object.keys(drafts).length) saveHint = "已恢复上次写的内容";
   }catch(err){
-    entries = {}; drafts = {}; currentDay = 1; saveHint = "";
+    entries = {}; drafts = {}; currentDay = 1; startDate = null; saveHint = "";
   }
 }
 function paintSaveHint(){
@@ -468,7 +505,7 @@ function paintSaveHint(){
 function persistNow(){
   if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
   try{
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({v:1, entries:entries, drafts:drafts, currentDay:currentDay}));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({v:1, entries:entries, drafts:drafts, currentDay:currentDay, startDate:inferStartDate()}));
     saveHint = "已保存 ✓";
   }catch(err){
     saveHint = "这台设备没能自动保存，记得下载备份";
@@ -499,7 +536,7 @@ function loadDraft(day){
     var e = entries[day];
     draft = {
       day: day,
-      date: e ? e.date : todayISO(),
+      date: e ? e.date : (inferStartDate() ? addDaysISO(startDate, day - 1) : todayISO()),
       traced: e && e.tracedMode==="typed" ? tracingOf(day) : "",
       readDone: !!(e && e.tracedMode==="read"),
       content: e ? e.content : ""
@@ -540,7 +577,7 @@ function paintTimer(){
 function renderToday(){
   var day = currentDay, week = weekOf(day), sentence = tracingOf(day), entry = entries[day];
   var ts = traceState(), traceComplete = ts.progress >= 0.9;
-  var isNext = day === nextDay();
+  var isNext = day === todayDay();
   var idx = -1;
   var chars = sentence.split("").map(function(ch){
     if(stripPunct(ch)) idx++;
@@ -600,7 +637,11 @@ function bindToday(){
   var $ = function(id){ return document.getElementById(id); };
   $("prev-day").onclick = function(){ goDay(currentDay-1); };
   $("next-day").onclick = function(){ goDay(currentDay+1); };
-  $("entry-date").onchange = function(e){ draft.date = e.target.value || todayISO(); rememberDraft(); };
+  $("entry-date").onchange = function(e){
+    draft.date = e.target.value || todayISO();
+    startDate = addDaysISO(draft.date, -(currentDay - 1)); // 改这一页的日期，整本日历跟着对齐
+    rememberDraft();
+  };
   $("timer-toggle").onclick = function(){
     if(timerLeft===0) timerLeft = 180;
     timerRunning = !timerRunning;
@@ -789,9 +830,10 @@ function updateStats(){
   document.getElementById("stat-realized").textContent = r;
   document.getElementById("progress-bar").style.width = (doneCount()/49*100)+"%";
   document.getElementById("progress").setAttribute("aria-valuenow", doneCount());
-  var nd = nextDay();
+  var nd = nextDay(), td = todayDay();
   document.getElementById("cta-start").textContent =
-    doneCount()===0 ? "开始写第 1 天" : nd===null ? "49 天写完了，回望一下" : "继续写第 "+nd+" 天";
+    doneCount()===0 ? "开始写第 1 天" : nd===null ? "49 天写完了，回望一下"
+    : !entries[td] ? "写今天的第 "+td+" 天" : "继续写第 "+nd+" 天";
 }
 function renderAll(){ renderToday(); renderJourney(); renderReview(); updateStats(); }
 function showTab(tab){
@@ -813,8 +855,8 @@ document.querySelectorAll("nav.tabs button").forEach(function(b){
   b.onclick = function(){ showTab(b.getAttribute("data-tab")); };
 });
 document.getElementById("cta-start").onclick = function(){
-  var nd = nextDay();
-  if(nd===null){ showTab("review"); } else { goDay(nd); }
+  var nd = nextDay(), td = todayDay();
+  if(nd===null){ showTab("review"); } else { goDay(entries[td] ? nd : td); }
 };
 document.getElementById("cta-guide").onclick = function(){
   showTab("guide");
@@ -824,9 +866,27 @@ document.getElementById("cta-guide").onclick = function(){
 document.querySelector(".js-today").textContent = formatDate(todayISO()) + " · 早上好";
 document.querySelector(".js-today-date").textContent = formatDate(todayISO());
 restoreState();
+currentDay = todayDay();    // 打开页面直接落在今天该写的那一页
 loadDraft(currentDay);
 renderGuide();
 renderAll();
+persistNow();
+
+/* 页面开着跨过午夜时，也自动翻到新的一天（只在还停留在昨天那一页时） */
+var lastAutoDay = currentDay, lastAutoDate = todayISO();
+setInterval(function(){
+  if(todayISO() === lastAutoDate) return;
+  var wasOnAutoPage = currentDay === lastAutoDay;
+  lastAutoDate = todayISO();
+  lastAutoDay = todayDay();
+  document.querySelector(".js-today").textContent = formatDate(todayISO()) + " · 早上好";
+  document.querySelector(".js-today-date").textContent = formatDate(todayISO());
+  if(wasOnAutoPage && currentDay !== lastAutoDay){
+    currentDay = lastAutoDay;
+    justSavedDay = null; notice = "";
+    loadDraft(currentDay); renderAll(); persistNow();
+  }
+}, 30000);
 </script>
 </body>
 </html>
